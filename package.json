@@ -1,0 +1,1 @@
+{ "name": "job-claim", "version": "1.0.0", "description": "Minimal poll-and-claim worker queue over any record store. Zero dependencies.", "main": "src/index.js", "scripts": { "test": "node test/test.js" }, "license": "MIT", "keywords": ["queue","worker","job","claim","poll","fifo","zero-dependency"], "author": "WCN Development Co" }
