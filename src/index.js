@@ -1,28 +1,68 @@
-// job-claim — minimal poll-and-claim worker queue over any record store.
-// Original code, released under MIT. Bring your own store.
-function oldestFirst(a, b) { return new Date(a.created_date) - new Date(b.created_date); }
-async function claimNext(store) {
-  const queued = await store.listQueued();
-  if (!queued || queued.length === 0) return null;
-  const job = [...queued].sort(oldestFirst)[0];
-  await store.markClaimed(job.id);
-  return job;
-}
-async function tick(store, handler) {
-  const job = await claimNext(store);
-  if (!job) return null;
-  try {
-    const result = await handler(job);
-    await store.markDone(job.id, result);
-    return { job, ok: true, result };
-  } catch (err) {
-    await store.markFailed(job.id, String(err));
-    return { job, ok: false, error: String(err) };
+/** WCN JobClaim — Worker job claiming with atomic lease acquisition. */
+class JobClaim {
+  constructor(options = {}) {
+    this.leaseTimeout = options.leaseTimeout || 30000;
+    this.maxRetries = options.maxRetries || 3;
+    this.jobs = new Map();
   }
+
+  addJob(id, payload) {
+    this.jobs.set(id, {
+      id, payload, status: 'pending', attempts: 0,
+      claimedBy: null, claimedAt: null, leaseExpiry: null,
+      result: null, error: null, completedAt: null
+    });
+  }
+
+  claim(workerId) {
+    const now = Date.now();
+    for (const [id, job] of this.jobs) {
+      if (job.status === 'pending' || (job.status === 'claimed' && now > job.leaseExpiry)) {
+        if (job.attempts >= this.maxRetries) { job.status = 'failed'; continue; }
+        job.status = 'claimed';
+        job.claimedBy = workerId;
+        job.claimedAt = now;
+        job.leaseExpiry = now + this.leaseTimeout;
+        job.attempts++;
+        return { id: job.id, payload: job.payload };
+      }
+    }
+    return null;
+  }
+
+  complete(jobId, result) {
+    const job = this.jobs.get(jobId);
+    if (!job || job.status !== 'claimed') return false;
+    job.status = 'completed';
+    job.result = result;
+    job.completedAt = Date.now();
+    return true;
+  }
+
+  fail(jobId, error) {
+    const job = this.jobs.get(jobId);
+    if (!job) return false;
+    job.status = job.attempts >= this.maxRetries ? 'failed' : 'pending';
+    job.error = error;
+    job.claimedBy = null;
+    return true;
+  }
+
+  heartbeat(jobId, workerId) {
+    const job = this.jobs.get(jobId);
+    if (!job || job.claimedBy !== workerId) return false;
+    job.leaseExpiry = Date.now() + this.leaseTimeout;
+    return true;
+  }
+
+  stats() {
+    const counts = { pending: 0, claimed: 0, completed: 0, failed: 0 };
+    for (const job of this.jobs.values()) counts[job.status]++;
+    return { total: this.jobs.size, ...counts };
+  }
+
+  getPending() { return [...this.jobs.values()].filter(j => j.status === 'pending'); }
+  getActive() { return [...this.jobs.values()].filter(j => j.status === 'claimed'); }
 }
-function run(store, handler, { pollMs = 2000 } = {}) {
-  let stopped = false;
-  (async () => { while (!stopped) { const h = await tick(store, handler); if (!h) await new Promise((r) => setTimeout(r, pollMs)); } })();
-  return () => { stopped = true; };
-}
-module.exports = { claimNext, tick, run };
+
+module.exports = { JobClaim };
